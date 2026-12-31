@@ -222,6 +222,8 @@ fn io_message(err: &io::Error) -> String {
 #[derive(Debug)]
 struct Member {
     name: String,
+    /// `data` holds only the areas between the holes.
+    sparse: bool,
     data: Vec<u8>,
     directory: bool,
 }
@@ -304,8 +306,11 @@ fn read_record(reader: &mut dyn Read, record: &mut [u8]) -> Result<usize, String
 enum ReadState {
     Header,
     Data {
+        /// More blocks of the sparse map come before the data.
+        map_continues: bool,
         remaining: usize,
         data: Vec<u8>,
+        sparse: bool,
         name: String,
         directory: bool,
         size: usize,
@@ -352,14 +357,17 @@ fn step_block(
             if header.size == 0 || header.directory {
                 members.push(Member {
                     name,
+                    sparse: typeflag == b'S',
                     data: Vec::new(),
                     directory: header.directory,
                 });
                 return Ok(());
             }
             *state = ReadState::Data {
+                map_continues: typeflag == b'S' && block.get(482).is_some_and(|b| *b != 0),
                 remaining: padded_size(header.size)?,
                 data: Vec::new(),
+                sparse: typeflag == b'S',
                 name,
                 directory: header.directory,
                 size: header.size,
@@ -367,12 +375,18 @@ fn step_block(
             Ok(())
         }
         ReadState::Data {
+            map_continues,
             remaining,
             data,
+            sparse,
             name,
             directory,
             size,
         } => {
+            if *map_continues {
+                *map_continues = block.get(504).is_some_and(|b| *b != 0);
+                return Ok(());
+            }
             let take = (*remaining).min(BLOCK);
             let piece = block
                 .get(..take)
@@ -383,6 +397,7 @@ fn step_block(
                 data.truncate(*size);
                 members.push(Member {
                     name: name.clone(),
+                    sparse: *sparse,
                     data: std::mem::take(data),
                     directory: *directory,
                 });
@@ -531,6 +546,9 @@ fn extract_archive_member(dest: &Path, member: &Member) -> Result<(), String> {
         return Err("empty member name".to_string());
     }
     let root = open_dir_path(dest)?;
+    if member.sparse {
+        return Err(format!("{}: extracting sparse files is not supported yet", member.name));
+    }
     let (dirs, last) = components.split_at(components.len() - 1);
     let parent = descend_dirs(&root, dirs, true)?;
     let target = proc_child(&parent, &last[0]);
@@ -1439,6 +1457,9 @@ mod tests {
         let before = fs::read(&archive).unwrap();
         assert_eq!(before[156], b'S');
         assert_eq!(before[482], 1);
+        let listed = read_archive(&mut before.as_slice(), DEFAULT_BLOCKING_FACTOR).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(extract_archive_member(&dir, &listed[0]).is_err());
 
         let parsed = parse_create_or_delete(&[
             "tar".to_string(),
